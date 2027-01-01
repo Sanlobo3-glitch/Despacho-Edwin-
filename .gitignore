@@ -1,0 +1,14 @@
+.gradle/
+build/
+app/build/
+local.properties
+entorno.txt
+*.log
+*.apk
+*.jks
+*.keystore
+keystore.properties
+.env
+gradle/
+gradlew
+gradlew.bat
