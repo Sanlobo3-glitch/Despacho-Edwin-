@@ -1,6 +1,7 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.lobo.despacho
+import androidx.compose.foundation.background
 
 import android.content.Context
 import android.widget.Toast
@@ -16,11 +17,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
@@ -103,78 +106,284 @@ private fun Confirmar(titulo: String, texto: String, si: () -> Unit, no: () -> U
         dismissButton = { TextButton(no) { Text("Volver") } })
 
 @Composable
-fun Registrar(a: Almacen) {
+fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
     val ctx = LocalContext.current
-    var placa by remember { mutableStateOf(a.placa) }
-    var abrir by remember { mutableStateOf(false) }
-    var servicio by remember { mutableStateOf<String?>(null) }
+    val repo = remember { SupabaseDatos(ctx) }
+    val scope = rememberCoroutineScope()
+
+    var vehiculos by remember { mutableStateOf<List<VehiculoRemoto>>(emptyList()) }
+    var servicios by remember { mutableStateOf<List<ServicioRemoto>>(emptyList()) }
+    var vehiculoId by remember { mutableStateOf<String?>(null) }
+    var elegirVehiculo by remember { mutableStateOf(false) }
+    var cargando by remember { mutableStateOf(true) }
+    var guardando by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    var servicio by remember { mutableStateOf<ServicioRemoto?>(null) }
     var ruta by remember { mutableStateOf("") }
     var desc by remember { mutableStateOf("") }
     var tarifa by remember { mutableStateOf("") }
     var ayer by remember { mutableStateOf(false) }
     var revisar by remember { mutableStateOf(false) }
 
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), Arrangement.spacedBy(14.dp)) {
+    val vehiculo = vehiculos.firstOrNull { it.id == vehiculoId }
+
+    LaunchedEffect(usuario.id) {
+        cargando = true
+        error = null
+        try {
+            vehiculos = repo.obtenerVehiculos()
+            servicios = repo.obtenerServicios()
+            vehiculoId = vehiculos.firstOrNull()?.id
+        } catch (e: Exception) {
+            error = e.message ?: "No se pudieron cargar los datos."
+        } finally {
+            cargando = false
+        }
+    }
+
+    Column(
+        Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        Arrangement.spacedBy(14.dp)
+    ) {
         Cabecera()
+
         Caja {
-            if (placa.isEmpty()) {
-                Titulo("Vincula el turno", "La placa queda atada al teléfono. Este equipo recuerda el vehículo y cada servicio entra a la matriz de la operación.")
-                if (abrir) Vinculo(a) { placa = a.placa } else Boton("Vincular placa") { abrir = true }
+            Titulo(
+                "Vehículo",
+                "Selecciona el vehículo con el que realizarás el servicio."
+            )
+
+            if (usuario.rol == "admin") {
+                Box {
+                    TextButton(onClick = { elegirVehiculo = true }) {
+                        Text(
+                            vehiculo?.let { "${it.placa} · ${it.telefono}" }
+                                ?: "Seleccionar vehículo"
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = elegirVehiculo,
+                        onDismissRequest = { elegirVehiculo = false }
+                    ) {
+                        vehiculos.forEach { v ->
+                            DropdownMenuItem(
+                                text = { Text("${v.placa} · ${v.telefono}") },
+                                onClick = {
+                                    vehiculoId = v.id
+                                    elegirVehiculo = false
+                                    servicio = null
+                                }
+                            )
+                        }
+                    }
+                }
             } else {
-                Titulo(placa, a.telefono)
-                TextButton({ placa = ""; abrir = true }) { Text("Cambiar placa") }
+                Text(
+                    vehiculo?.let { "${it.placa} · ${it.telefono}" }
+                        ?: "Vehículo no asignado",
+                    color = if (vehiculo == null) Gris else Verde,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            if (cargando) {
+                CircularProgressIndicator(color = Verde)
+            }
+
+            error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = {
+                    scope.launch {
+                        cargando = true
+                        error = null
+                        try {
+                            vehiculos = repo.obtenerVehiculos()
+                            servicios = repo.obtenerServicios()
+                            vehiculoId = vehiculos.firstOrNull()?.id
+                        } catch (e: Exception) {
+                            error = e.message ?: "Error al cargar."
+                        } finally {
+                            cargando = false
+                        }
+                    }
+                }) {
+                    Text("Reintentar")
+                }
+            }
+
+            if (!cargando && vehiculos.isEmpty() && error == null) {
+                Text(
+                    if (usuario.rol == "admin")
+                        "Todavía no hay vehículos activos. Registra uno desde Flota."
+                    else
+                        "No tienes un vehículo activo asignado. Solicita al administrador que te asigne uno.",
+                    color = Gris
+                )
             }
         }
+
         val s = servicio
+
         if (s == null) {
-            Titulo("Nuevo servicio", "Elige la baldosa. Luego ruta, descripción y tarifa.")
-            SERVICIOS.indices.chunked(2).forEach { fila ->
+            Titulo(
+                "Nuevo servicio",
+                "Elige la baldosa. Luego ruta, descripción y tarifa."
+            )
+
+            servicios.chunked(2).forEachIndexed { filaIndex, fila ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    fila.forEach { i ->
-                        Surface({
-                            if (placa.isEmpty()) aviso(ctx, "Primero vincula la placa") else servicio = SERVICIOS[i]
-                        }, Modifier.weight(1f), shape = RoundedCornerShape(28.dp), color = Tarjeta,
-                            border = BorderStroke(1.dp, Borde)) {
-                            Column(Modifier.padding(14.dp), Arrangement.spacedBy(4.dp)) {
-                                Icon(ICONOS[i], null, tint = Verde)
+                    fila.forEachIndexed { columna, item ->
+                        val indice = filaIndex * 2 + columna
+                        Surface(
+                            onClick = {
+                                if (vehiculo == null) {
+                                    aviso(ctx, "Primero selecciona un vehículo")
+                                } else {
+                                    servicio = item
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(28.dp),
+                            color = Tarjeta,
+                            border = BorderStroke(1.dp, Borde)
+                        ) {
+                            Column(
+                                Modifier.padding(14.dp),
+                                Arrangement.spacedBy(4.dp)
+                            ) {
+                                ICONOS.getOrNull(indice)?.let {
+                                    Icon(it, null, tint = Verde)
+                                }
                                 Spacer(Modifier.height(6.dp))
-                                Text(SERVICIOS[i], fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
-                                Text(AYUDAS[i], color = Gris, fontSize = 14.sp, maxLines = 1)
+                                Text(
+                                    item.nombre,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    AYUDAS.getOrNull(indice) ?: item.codigo,
+                                    color = Gris,
+                                    fontSize = 14.sp,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
+
                     if (fila.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
         } else {
             Caja {
-                Text(s, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                Text(s.nombre, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "${vehiculo?.placa.orEmpty()} · ${vehiculo?.telefono.orEmpty()}",
+                    color = Gris
+                )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Pastilla("Hoy", !ayer) { ayer = false }
                     Pastilla("Ayer", ayer) { ayer = true }
                 }
+
                 Campo(ruta, "Ruta") { ruta = it }
-                val frecuentes = remember(s) {
-                    a.viajes().filter { it.servicio == s && !it.anulado }.map { it.ruta }.reversed().distinct().take(5)
+
+                val frecuentes = remember(s.codigo) {
+                    a.viajes()
+                        .filter { it.servicio == s.codigo && !it.anulado }
+                        .map { it.ruta }
+                        .reversed()
+                        .distinct()
+                        .take(5)
                 }
-                Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                    frecuentes.forEach { Pastilla(it, ruta == it) { ruta = it } }
+
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    Arrangement.spacedBy(8.dp)
+                ) {
+                    frecuentes.forEach {
+                        Pastilla(it, ruta == it) { ruta = it }
+                    }
                 }
+
                 Campo(desc, "Descripción") { desc = it }
-                Campo(tarifa, "Tarifa (pesos)", KeyboardType.Number) { t -> tarifa = t.filter(Char::isDigit).take(8) }
-                val fecha = (if (ayer) hoy().minusDays(1) else hoy()).toString()
-                Boton("Guardar servicio") {
-                    if (ruta.trim().length < 2 || tarifa.toLongOrNull() == null) aviso(ctx, "Falta ruta o tarifa")
-                    else revisar = true
+                Campo(tarifa, "Tarifa (pesos)", KeyboardType.Number) {
+                    tarifa = it.filter(Char::isDigit).take(8)
                 }
-                if (revisar) Confirmar("Revisa el viaje",
-                    "$s\n$fecha · $placa\n${ruta.trim()}\n${pesos(tarifa.toLong())}",
-                    si = {
-                        a.guardar(Viaje(fecha, placa, a.telefono, s, ruta.trim(), desc.trim(), tarifa.toLong()))
-                        revisar = false; ruta = ""; desc = ""; tarifa = ""; ayer = false; servicio = null
-                        aviso(ctx, "Guardado")
-                    }, no = { revisar = false })
-                TextButton({ servicio = null }) { Text("Cancelar") }
+
+                val fecha = (if (ayer) hoy().minusDays(1) else hoy()).toString()
+
+                Boton("Guardar servicio") {
+                    if (vehiculo == null) {
+                        aviso(ctx, "Selecciona un vehículo")
+                    } else if (ruta.trim().length < 2 || tarifa.toLongOrNull() == null) {
+                        aviso(ctx, "Falta ruta o tarifa")
+                    } else {
+                        revisar = true
+                    }
+                }
+
+                if (revisar) {
+                    Confirmar(
+                        "Revisa el viaje",
+                        "${s.nombre}\n$fecha · ${vehiculo?.placa}\n${ruta.trim()}\n${pesos(tarifa.toLong())}",
+                        si = {
+                            val v = vehiculo
+                            if (v != null && !guardando) {
+                                scope.launch {
+                                    guardando = true
+                                    try {
+                                        repo.guardarViaje(
+                                            fecha = fecha,
+                                            vehiculoId = v.id,
+                                            servicioId = s.id,
+                                            placa = v.placa,
+                                            telefono = v.telefono,
+                                            ruta = ruta.trim(),
+                                            descripcion = desc.trim(),
+                                            tarifa = tarifa.toLong()
+                                        )
+
+                                        a.guardar(
+                                            Viaje(
+                                                fecha,
+                                                v.placa,
+                                                v.telefono,
+                                                s.codigo,
+                                                ruta.trim(),
+                                                desc.trim(),
+                                                tarifa.toLong()
+                                            )
+                                        )
+
+                                        revisar = false
+                                        ruta = ""
+                                        desc = ""
+                                        tarifa = ""
+                                        ayer = false
+                                        servicio = null
+                                        aviso(ctx, "Viaje guardado en Supabase")
+                                    } catch (e: Exception) {
+                                        aviso(
+                                            ctx,
+                                            e.message ?: "No se pudo guardar el viaje"
+                                        )
+                                    } finally {
+                                        guardando = false
+                                    }
+                                }
+                            }
+                        },
+                        no = { revisar = false }
+                    )
+                }
+
+                TextButton({ servicio = null }) {
+                    Text("Cancelar")
+                }
             }
         }
     }
@@ -182,7 +391,6 @@ fun Registrar(a: Almacen) {
 
 @Composable
 fun Matriz(a: Almacen) {
-    val ctx = LocalContext.current
     var rango by remember { mutableStateOf("Hoy") }
     var filtro by remember { mutableStateOf("Todos") }
     var busca by remember { mutableStateOf("") }
@@ -242,26 +450,576 @@ fun Matriz(a: Almacen) {
     }
 }
 
+@Suppress("UNUSED_PARAMETER")
 @Composable
-fun Flota(a: Almacen) {
-    var flota by remember { mutableStateOf(a.flota()) }
-    var actual by remember { mutableStateOf(a.placa) }
-    val desde = hoy().minusDays(29).toString()
-    val viajes = remember { a.viajes().filter { !it.anulado && it.fecha >= desde } }
+fun Flota(a: Almacen, usuario: PerfilAutenticado) {
+    val ctx = LocalContext.current
+    val repo = remember { SupabaseDatos(ctx) }
+    val scope = rememberCoroutineScope()
 
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), Arrangement.spacedBy(12.dp)) {
+    var vehiculos by remember { mutableStateOf<List<VehiculoRemoto>>(emptyList()) }
+    var choferes by remember { mutableStateOf<List<ChoferRemoto>>(emptyList()) }
+
+    var placa by remember { mutableStateOf("") }
+    var telefono by remember { mutableStateOf("") }
+
+    var cargando by remember { mutableStateOf(true) }
+    var guardando by remember { mutableStateOf(false) }
+    var procesandoId by remember { mutableStateOf<String?>(null) }
+    var menuVehiculo by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var codigoGenerado by remember { mutableStateOf<String?>(null) }
+    var choferPorCambiar by remember { mutableStateOf<ChoferRemoto?>(null) }
+
+    suspend fun cargarDatos() {
+        vehiculos = repo.obtenerVehiculos()
+        choferes = repo.obtenerChoferes()
+    }
+
+    LaunchedEffect(usuario.id) {
+        cargando = true
+        error = null
+        try {
+            cargarDatos()
+        } catch (e: Exception) {
+            error = e.message ?: "No se pudo cargar la flota."
+        } finally {
+            cargando = false
+        }
+    }
+
+    Column(
+        Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        Arrangement.spacedBy(12.dp)
+    ) {
         Cabecera()
-        Titulo("Flota", "Cada placa vive con un teléfono. Si la placa ya existe, el número se actualiza.")
-        Caja { Vinculo(a) { flota = a.flota(); actual = a.placa } }
-        flota.forEach { (p, t) ->
-            val suyos = viajes.filter { it.placa == p }
-            Caja {
-                Text(p, fontWeight = FontWeight.Bold)
-                Text(t, color = Gris)
-                Text("${suyos.size} servicios en 30 días · ${pesos(suyos.sumOf { it.tarifa })}", color = Gris, fontSize = 13.sp)
-                if (p == actual) Text("En este equipo", color = Verde)
-                else TextButton({ a.vincular(p, t); actual = p }) { Text("Usar aquí") }
+        Titulo(
+            "Flota",
+            "Registra vehículos y administra las asignaciones a los choferes."
+        )
+
+        Caja {
+            Text("Registrar vehículo", fontWeight = FontWeight.SemiBold)
+
+            Campo(placa, "Placa") {
+                placa = it.uppercase().filter(Char::isLetterOrDigit)
             }
+
+            Campo(telefono, "Teléfono", KeyboardType.Phone) {
+                telefono = it.filter(Char::isDigit)
+            }
+
+            Boton("Registrar vehículo") {
+                if (!PLACA.matches(placa) || !TELEFONO.matches(telefono)) {
+                    aviso(ctx, "Revisa la placa o el teléfono")
+                } else if (!guardando) {
+                    scope.launch {
+                        guardando = true
+                        error = null
+                        try {
+                            repo.guardarVehiculo(placa, telefono, null)
+                            placa = ""
+                            telefono = ""
+                            cargarDatos()
+                            aviso(ctx, "Vehículo registrado en Supabase")
+                        } catch (e: Exception) {
+                            error = e.message ?: "No se pudo registrar el vehículo."
+                        } finally {
+                            guardando = false
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cargando) {
+            CircularProgressIndicator(color = Verde)
+        }
+
+        error?.let {
+            Text(it, color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = {
+                scope.launch {
+                    cargando = true
+                    error = null
+                    try {
+                        cargarDatos()
+                    } catch (e: Exception) {
+                        error = e.message ?: "No se pudo cargar la flota."
+                    } finally {
+                        cargando = false
+                    }
+                }
+            }) {
+                Text("Reintentar")
+            }
+        }
+
+        if (!cargando && vehiculos.isEmpty() && error == null) {
+            Text("Todavía no hay vehículos activos.", color = Gris)
+        }
+
+        vehiculos.forEach { v ->
+            val choferActual = choferes.firstOrNull { it.id == v.choferId }
+
+            val disponibles = choferes.filter { chofer ->
+                chofer.activo && (
+                    chofer.id == v.choferId ||
+                    vehiculos.none { otro ->
+                        otro.id != v.id && otro.choferId == chofer.id
+                    }
+                )
+            }
+
+            Caja {
+                Text(v.placa, fontWeight = FontWeight.Bold)
+                Text(v.telefono, color = Gris)
+
+                if (v.choferId == null) {
+                    Boton(
+                        "Generar clave de activación",
+                        activo = procesandoId == null
+                    ) {
+                        scope.launch {
+                            procesandoId = "codigo-${v.id}"
+                            error = null
+                            try {
+                                codigoGenerado =
+                                    SupabaseActivacion.crearCodigo(ctx, v.id)
+                            } catch (e: Exception) {
+                                error = e.message
+                                    ?: "No se pudo generar la clave."
+                            } finally {
+                                procesandoId = null
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    choferActual?.nombre ?: "Sin chofer asignado",
+                    color = if (choferActual == null) Gris else Verde
+                )
+
+                if (choferActual != null) {
+                    Text(
+                        if (choferActual.activo)
+                            "Acceso activo"
+                        else
+                            "Acceso desactivado",
+                        color = if (choferActual.activo)
+                            Verde
+                        else
+                            MaterialTheme.colorScheme.error
+                    )
+
+                    TextButton(
+                        enabled = procesandoId == null,
+                        onClick = { choferPorCambiar = choferActual }
+                    ) {
+                        Text(
+                            if (choferActual.activo)
+                                "Desactivar acceso"
+                            else
+                                "Activar acceso"
+                        )
+                    }
+                }
+
+                Box {
+                    TextButton(
+                        enabled = procesandoId == null,
+                        onClick = { menuVehiculo = v.id }
+                    ) {
+                        Text(
+                            if (choferActual == null)
+                                "Asignar chofer"
+                            else
+                                "Cambiar chofer"
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = menuVehiculo == v.id,
+                        onDismissRequest = { menuVehiculo = null }
+                    ) {
+                        if (disponibles.isEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("No hay choferes disponibles") },
+                                enabled = false,
+                                onClick = {}
+                            )
+                        }
+
+                        disponibles.forEach { chofer ->
+                            DropdownMenuItem(
+                                text = { Text(chofer.nombre) },
+                                onClick = {
+                                    menuVehiculo = null
+                                    scope.launch {
+                                        procesandoId = v.id
+                                        error = null
+                                        try {
+                                            repo.actualizarAsignacionVehiculo(
+                                                v.id,
+                                                chofer.id
+                                            )
+                                            cargarDatos()
+                                            aviso(ctx, "Vehículo asignado correctamente")
+                                        } catch (e: Exception) {
+                                            error = e.message
+                                                ?: "No se pudo asignar el vehículo."
+                                        } finally {
+                                            procesandoId = null
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (choferActual != null) {
+                    TextButton(
+                        enabled = procesandoId == null,
+                        onClick = {
+                            scope.launch {
+                                procesandoId = v.id
+                                error = null
+                                try {
+                                    repo.actualizarAsignacionVehiculo(v.id, null)
+                                    cargarDatos()
+                                    aviso(ctx, "Asignación revocada")
+                                } catch (e: Exception) {
+                                    error = e.message
+                                        ?: "No se pudo revocar la asignación."
+                                } finally {
+                                    procesandoId = null
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Revocar asignación", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+
+                if (
+                    procesandoId == v.id ||
+                    procesandoId == "codigo-${v.id}" ||
+                    procesandoId == "chofer-${choferActual?.id}"
+                ) {
+                    CircularProgressIndicator(color = Verde)
+                }
+            }
+        }
+    }
+
+    codigoGenerado?.let { codigo ->
+        AlertDialog(
+            onDismissRequest = { codigoGenerado = null },
+            title = { Text("Clave de activación") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Comparte esta clave con el chofer. Tiene una vigencia de 7 días y solo puede utilizarse una vez."
+                    )
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(
+                            codigo,
+                            fontWeight = FontWeight.Bold,
+                            color = Verde
+                        )
+                    }
+                    Text(
+                        "Si generas otra clave, la anterior sin usar quedará revocada.",
+                        color = Gris
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { codigoGenerado = null }) {
+                    Text("Cerrar")
+                }
+            }
+        )
+    }
+
+    choferPorCambiar?.let { chofer ->
+        Confirmar(
+            titulo = if (chofer.activo)
+                "¿Desactivar acceso?"
+            else
+                "¿Activar acceso?",
+            texto = if (chofer.activo)
+                "El chofer no podrá ingresar. Su asignación e historial se conservarán."
+            else
+                "El chofer podrá volver a ingresar. Su asignación e historial se conservarán.",
+            si = {
+                choferPorCambiar = null
+                scope.launch {
+                    procesandoId = "chofer-${chofer.id}"
+                    error = null
+                    try {
+                        SupabaseActivacion.cambiarAccesoChofer(
+                            ctx,
+                            chofer.id,
+                            !chofer.activo
+                        )
+                        cargarDatos()
+                        aviso(
+                            ctx,
+                            if (chofer.activo)
+                                "Acceso desactivado"
+                            else
+                                "Acceso activado"
+                        )
+                    } catch (e: Exception) {
+                        error = e.message
+                            ?: "No se pudo cambiar el acceso."
+                    } finally {
+                        procesandoId = null
+                    }
+                }
+            },
+            no = { choferPorCambiar = null }
+        )
+    }
+}
+
+
+@Composable
+fun PantallaLogin(
+    procesando: Boolean,
+    error: String?,
+    alEntrar: (String, String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var modoActivacion by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+
+    var placa by remember { mutableStateOf("") }
+    var telefono by remember { mutableStateOf("") }
+    var codigo by remember { mutableStateOf("") }
+    var nombre by remember { mutableStateOf("") }
+    var correoActivacion by remember { mutableStateOf("") }
+    var claveActivacion by remember { mutableStateOf("") }
+
+    var activando by remember { mutableStateOf(false) }
+    var errorActivacion by remember { mutableStateOf<String?>(null) }
+
+    Box(
+        Modifier.fillMaxSize().background(Fondo),
+        contentAlignment = androidx.compose.ui.Alignment.Center
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                "DESPACHO",
+                color = Verde,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                if (modoActivacion) "Activar cuenta" else "Bienvenido",
+                color = Tinta,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                if (modoActivacion)
+                    "Registra tus datos para vincular tu cuenta al vehículo autorizado."
+                else
+                    "Ingresa con tu cuenta autorizada de la empresa.",
+                color = Gris
+            )
+
+            Caja {
+                if (!modoActivacion) {
+                    Campo(email, "Correo electrónico", KeyboardType.Email) {
+                        email = it
+                    }
+
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Contraseña") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    if (!error.isNullOrBlank()) {
+                        Text(
+                            error,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 13.sp
+                        )
+                    }
+
+                    Boton(
+                        if (procesando) "Ingresando..." else "Iniciar sesión",
+                        activo = !procesando &&
+                            email.isNotBlank() &&
+                            password.isNotBlank()
+                    ) {
+                        alEntrar(email.trim(), password)
+                    }
+
+                    TextButton(
+                        enabled = !procesando,
+                        onClick = {
+                            errorActivacion = null
+                            modoActivacion = true
+                        }
+                    ) {
+                        Text("¿Primera vez? Activar cuenta")
+                    }
+
+                    if (procesando) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = Verde
+                        )
+                    }
+                } else {
+                    Campo(placa, "Placa") {
+                        placa = it.uppercase().filter(Char::isLetterOrDigit)
+                    }
+
+                    Campo(telefono, "Teléfono", KeyboardType.Phone) {
+                        telefono = it.filter(Char::isDigit)
+                    }
+
+                    Campo(codigo, "Clave de activación") {
+                        codigo = it.uppercase().filter { c ->
+                            c.isLetterOrDigit() || c == '-'
+                        }
+                    }
+
+                    Campo(nombre, "Nombre completo") {
+                        nombre = it
+                    }
+
+                    Campo(
+                        correoActivacion,
+                        "Correo electrónico",
+                        KeyboardType.Email
+                    ) {
+                        correoActivacion = it
+                    }
+
+                    OutlinedTextField(
+                        value = claveActivacion,
+                        onValueChange = { claveActivacion = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Crear contraseña") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    errorActivacion?.let {
+                        Text(
+                            it,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 13.sp
+                        )
+                    }
+
+                    Boton(
+                        if (activando) "Activando cuenta..." else "Activar cuenta",
+                        activo = !activando &&
+                            placa.isNotBlank() &&
+                            telefono.isNotBlank() &&
+                            codigo.isNotBlank() &&
+                            nombre.isNotBlank() &&
+                            correoActivacion.isNotBlank() &&
+                            claveActivacion.length >= 8
+                    ) {
+                        if (!PLACA.matches(placa)) {
+                            errorActivacion = "Revisa la placa."
+                        } else if (!TELEFONO.matches(telefono)) {
+                            errorActivacion = "Revisa el teléfono."
+                        } else if (!android.util.Patterns.EMAIL_ADDRESS
+                                .matcher(correoActivacion.trim()).matches()) {
+                            errorActivacion = "Revisa el correo electrónico."
+                        } else if (claveActivacion.length < 8) {
+                            errorActivacion = "La contraseña debe tener al menos 8 caracteres."
+                        } else {
+                            scope.launch {
+                                activando = true
+                                errorActivacion = null
+                                try {
+                                    val mensaje = SupabaseActivacion.activarCuenta(
+                                        placa,
+                                        telefono,
+                                        codigo,
+                                        nombre,
+                                        correoActivacion,
+                                        claveActivacion
+                                    )
+
+                                    email = correoActivacion.trim()
+                                    password = ""
+                                    placa = ""
+                                    telefono = ""
+                                    codigo = ""
+                                    nombre = ""
+                                    correoActivacion = ""
+                                    claveActivacion = ""
+                                    modoActivacion = false
+
+                                    aviso(ctx, mensaje)
+                                } catch (e: Exception) {
+                                    errorActivacion = e.message
+                                        ?: "No se pudo activar la cuenta."
+                                } finally {
+                                    activando = false
+                                }
+                            }
+                        }
+                    }
+
+                    if (activando) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = Verde
+                        )
+                    }
+
+                    TextButton(
+                        enabled = !activando,
+                        onClick = {
+                            errorActivacion = null
+                            modoActivacion = false
+                        }
+                    ) {
+                        Text("Volver al inicio de sesión")
+                    }
+                }
+            }
+
+            Text(
+                "El acceso depende de tu cuenta y permisos asignados en Supabase.",
+                color = Gris,
+                fontSize = 12.sp
+            )
         }
     }
 }

@@ -58,13 +58,13 @@ class Almacen(context: Context) {
     }
 
     fun flota(): Map<String, String> {
-        val o = JSONObject(p.getString("flota", "{}"))
+        val o = JSONObject(p.getString("flota", "{}") ?: "{}")
         val actual = if (placa.isEmpty()) emptyMap() else mapOf(placa to telefono)
         return actual + o.keys().asSequence().associateWith { o.getString(it) }
     }
 
     fun vincular(nueva: String, tel: String) {
-        val o = JSONObject(p.getString("flota", "{}")).put(nueva, tel)
+        val o = JSONObject(p.getString("flota", "{}") ?: "{}").put(nueva, tel)
         p.edit().putString("flota", o.toString()).apply()
         placa = nueva
         telefono = tel
