@@ -19,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -46,9 +47,15 @@ private fun aviso(c: Context, m: String) = Toast.makeText(c, m, Toast.LENGTH_SHO
 
 private val AYUDAS = listOf("Carga aérea", "Fruta", "Código interno", "Fruta", "Retorno", "Materiales", "Entre fincas",
     "Puerto", "Carga general", "Flor de corte", "Sin clasificar", "Material vegetal", "Tiempo de espera", "Plantas")
-private val ICONOS = listOf(Icons.Outlined.Flight, Icons.Outlined.Spa, Icons.Outlined.Warehouse, Icons.Outlined.Eco, Icons.Outlined.Undo,
-    Icons.Outlined.Inventory2, Icons.Outlined.Route, Icons.Outlined.DirectionsBoat, Icons.Outlined.LocalShipping,
-    Icons.Outlined.LocalFlorist, Icons.Outlined.MoreHoriz, Icons.Outlined.Grass, Icons.Outlined.PauseCircle, Icons.Outlined.Yard)
+private val ICONOS = mapOf(
+    "AEROPUERTO" to Icons.Outlined.Flight, "ARANDANOS" to Icons.Outlined.Spa,
+    "BM" to Icons.Outlined.Warehouse, "CEREZO" to Icons.Outlined.Business, "CERESO" to Icons.Outlined.Business,
+    "DEVOLUCION" to Icons.Outlined.Undo, "INSUMOS" to Icons.Outlined.Inventory2,
+    "INTERFINCAS" to Icons.Outlined.Route, "MARITIMO" to Icons.Outlined.DirectionsBoat,
+    "MERCANCIA" to Icons.Outlined.LocalShipping, "ORQUIDEAS" to Icons.Outlined.LocalFlorist,
+    "OTROS" to Icons.Outlined.MoreHoriz, "PROPAGACION" to Icons.Outlined.Grass,
+    "STAND BYE" to Icons.Outlined.PauseCircle, "UNIPLANTAS" to Icons.Outlined.Yard)
+private fun iconoServicio(codigo: String) = ICONOS[codigo.uppercase()] ?: Icons.Outlined.LocalShipping
 
 @Composable
 private fun Caja(modifier: Modifier = Modifier.fillMaxWidth(), contenido: @Composable ColumnScope.() -> Unit) =
@@ -132,11 +139,17 @@ fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
         cargando = true
         error = null
         try {
+            sincronizarPendientes(ctx, usuario.id)
             vehiculos = repo.obtenerVehiculos()
             servicios = repo.obtenerServicios()
+            ColaPendientes.cachear(ctx, vehiculos, servicios)
             vehiculoId = vehiculos.firstOrNull()?.id
         } catch (e: Exception) {
-            error = e.message ?: "No se pudieron cargar los datos."
+            vehiculos = ColaPendientes.vehiculosCache(ctx)
+            servicios = ColaPendientes.serviciosCache(ctx)
+            vehiculoId = vehiculos.firstOrNull()?.id
+            error = if (vehiculos.isEmpty()) (mensajeError(e))
+                else "Sin conexión: puedes registrar y se subirá después."
         } finally {
             cargando = false
         }
@@ -199,11 +212,13 @@ fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
                         cargando = true
                         error = null
                         try {
+                            sincronizarPendientes(ctx, usuario.id)
                             vehiculos = repo.obtenerVehiculos()
                             servicios = repo.obtenerServicios()
+                            ColaPendientes.cachear(ctx, vehiculos, servicios)
                             vehiculoId = vehiculos.firstOrNull()?.id
                         } catch (e: Exception) {
-                            error = e.message ?: "Error al cargar."
+                            error = mensajeError(e)
                         } finally {
                             cargando = false
                         }
@@ -253,12 +268,10 @@ fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
                                 Modifier.padding(14.dp),
                                 Arrangement.spacedBy(4.dp)
                             ) {
-                                ICONOS.getOrNull(indice)?.let {
-                                    Icon(it, null, tint = Verde)
-                                }
+Icon(iconoServicio(item.codigo), null, tint = Verde)
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    item.nombre,
+                                    nombreVisibleServicio(item.nombre),
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.sp,
                                     maxLines = 1
@@ -329,7 +342,7 @@ fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
                 if (revisar) {
                     Confirmar(
                         "Revisa el viaje",
-                        "${s.nombre}\n$fecha · ${vehiculo?.placa}\n${ruta.trim()}\n${pesos(tarifa.toLong())}",
+                        "${nombreVisibleServicio(s.nombre)}\n$fecha · ${vehiculo?.placa}\n${ruta.trim()}\n${pesos(tarifa.toLong())}",
                         si = {
                             val v = vehiculo
                             if (v != null && !guardando) {
@@ -367,10 +380,15 @@ fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
                                         servicio = null
                                         aviso(ctx, "Viaje guardado en Supabase")
                                     } catch (e: Exception) {
-                                        aviso(
-                                            ctx,
-                                            e.message ?: "No se pudo guardar el viaje"
-                                        )
+                                        val local = Viaje(fecha, v.placa, v.telefono, s.codigo,
+                                            ruta.trim(), desc.trim(), tarifa.toLong(), pendiente = true)
+                                        a.guardar(local)
+                                        ColaPendientes.agregar(ctx, ViajePendiente(local.id, usuario.id,
+                                            fecha, v.id, s.id, s.codigo, v.placa, v.telefono,
+                                            ruta.trim(), desc.trim(), tarifa.toLong()))
+                                        revisar = false; ruta = ""; desc = ""; tarifa = ""
+                                        ayer = false; servicio = null
+                                        aviso(ctx, "Sin conexión: viaje guardado en el teléfono, se subirá solo")
                                     } finally {
                                         guardando = false
                                     }
@@ -390,27 +408,67 @@ fun Registrar(a: Almacen, usuario: PerfilAutenticado) {
 }
 
 @Composable
-fun Matriz(a: Almacen) {
+fun Matriz(a: Almacen, usuario: PerfilAutenticado) {
+    val ctx = LocalContext.current
+    val repo = remember { SupabaseDatos(ctx) }
+    val scope = rememberCoroutineScope()
     var rango by remember { mutableStateOf("Hoy") }
     var filtro by remember { mutableStateOf("Todos") }
     var busca by remember { mutableStateOf("") }
-    var viajes by remember { mutableStateOf(a.viajes()) }
+    var viajes by remember { mutableStateOf<List<Viaje>>(emptyList()) }
+    var cargando by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
     var porAnular by remember { mutableStateOf<Viaje?>(null) }
+    var porBorrar by remember { mutableStateOf<Viaje?>(null) }
+
+    suspend fun cargar() {
+        sincronizarPendientes(ctx, usuario.id)
+        val servicios = repo.obtenerServicios().associateBy { it.id }
+        val pendientes = ColaPendientes.listar(ctx).filter { it.usuarioId == usuario.id }.map { v ->
+            Viaje(v.fecha, v.placa, v.telefono, nombreVisibleServicio(v.servicio), v.ruta, v.descripcion, v.tarifa,
+                false, v.localId, pendiente = true) }
+        viajes = pendientes + repo.obtenerViajes().map { v ->
+            Viaje(v.fecha, v.placa, v.telefono,
+                nombreVisibleServicio(servicios[v.servicioId]?.codigo ?: "OTROS"),
+                v.ruta, v.descripcion, v.tarifa, v.anulado, v.id)
+        }
+    }
+    LaunchedEffect(usuario.id) {
+        cargando = true; error = null
+        try { cargar() } catch (e: Exception) {
+            // Sin red se muestra lo guardado en este telefono, sin perder la pantalla
+            viajes = ColaPendientes.listar(ctx).filter { it.usuarioId == usuario.id }.map { v -> Viaje(v.fecha, v.placa, v.telefono, nombreVisibleServicio(v.servicio), v.ruta, v.descripcion, v.tarifa, false, v.localId, pendiente = true) } + a.viajes().filter { local -> ColaPendientes.listar(ctx).none { it.localId == local.id } }; error = mensajeError(e)
+        } finally { cargando = false }
+    }
     porAnular?.let { v ->
         Confirmar("¿Anular este viaje?", "${v.servicio} · ${v.ruta} · ${pesos(v.tarifa)}",
-            si = { a.anular(v.id); viajes = a.viajes(); porAnular = null }, no = { porAnular = null })
+            si = {
+                porAnular = null
+                scope.launch {
+                    try { repo.anularViaje(v.id); a.anular(v.id); cargar(); aviso(ctx, "Viaje anulado") }
+                    catch (e: Exception) { aviso(ctx, mensajeError(e)) }
+                }
+            }, no = { porAnular = null })
+    }
+    porBorrar?.let { v ->
+        Confirmar("¿Borrar este pendiente?", "${v.servicio} · ${v.ruta} · ${pesos(v.tarifa)}\nTodavía no se ha subido, se perderá.",
+            si = {
+                porBorrar = null
+                ColaPendientes.quitar(ctx, v.id)
+                viajes = viajes.filter { it.id != v.id }
+                aviso(ctx, "Pendiente borrado")
+            }, no = { porBorrar = null })
     }
     val desde = hoy().minusDays(when (rango) { "Ayer" -> 1L; "7 días" -> 6L; "30 días" -> 29L; "Anulados" -> 399L; else -> 0L }).toString()
     val hasta = (if (rango == "Ayer") hoy().minusDays(1) else hoy()).toString()
     val lista = viajes.filter { v ->
         v.fecha in desde..hasta && v.anulado == (rango == "Anulados") &&
             (filtro == "Todos" || v.servicio == filtro) &&
-            "${v.placa} ${v.ruta} ${v.telefono}".contains(busca.trim(), true)
-    }.reversed()
-
+            "${v.placa} ${v.ruta} ${v.telefono} ${v.descripcion}".contains(busca.trim(), true)
+    }
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Cabecera() }
-        item { Titulo("Matriz de la operación", "Fecha, placa, teléfono, servicio, ruta, descripción y tarifa. Por ahora, solo los viajes de este teléfono.") }
+        item { Titulo("Matriz de la operación", if (usuario.rol == "admin") "Todos los viajes registrados en Supabase." else "Tus viajes registrados en Supabase.") }
         item {
             Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
                 listOf("Hoy", "Ayer", "7 días", "30 días", "Anulados").forEach { Pastilla(it, rango == it) { rango = it } }
@@ -423,9 +481,11 @@ fun Matriz(a: Almacen) {
         }
         item {
             OutlinedTextField(busca, { busca = it }, Modifier.fillMaxWidth(), singleLine = true,
-                placeholder = { Text("Buscar placa, ruta o teléfono") },
+                placeholder = { Text("Buscar placa, ruta, teléfono o descripción") },
                 leadingIcon = { Icon(Icons.Outlined.Search, null) }, shape = RoundedCornerShape(14.dp))
         }
+        if (cargando) item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = Verde) }
+        error?.let { e -> item { Text(e, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) } }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("Servicios" to "${lista.size}", "Placas" to "${lista.map { it.placa }.distinct().size}",
@@ -435,16 +495,23 @@ fun Matriz(a: Almacen) {
             }
         }
         item { BotonesExportar(lista) }
-        if (lista.isEmpty()) item {
+        if (!cargando && lista.isEmpty()) item {
             Caja { Text("No hay servicios en este rango. Cuando guardas un viaje, aparece aquí.", color = Gris) }
         }
-        items(lista.size) { n ->
+        items(lista.size, key = { lista[it].id }) { n ->
             val v = lista[n]
             Caja {
-                Text("${v.servicio} · ${pesos(v.tarifa)}", fontWeight = FontWeight.SemiBold)
+                Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                    Text(v.servicio, fontWeight = FontWeight.SemiBold)
+                    Text(pesos(v.tarifa), fontWeight = FontWeight.Bold, color = Verde)
+                }
                 Text("${v.fecha} · ${v.placa} · ${v.telefono}", color = Gris, fontSize = 13.sp)
-                Text("${v.ruta} ${v.descripcion}")
-                if (!v.anulado) TextButton({ porAnular = v }) { Text("Anular") }
+                Text(v.ruta, fontWeight = FontWeight.Medium)
+                if (v.descripcion.isNotBlank()) Text(v.descripcion, color = Gris, fontSize = 13.sp)
+                if (v.pendiente) Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Pendiente de subir", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
+                    TextButton({ porBorrar = v }) { Text("Borrar", color = MaterialTheme.colorScheme.error) }
+                } else if (!v.anulado) TextButton({ porAnular = v }) { Text("Anular", color = MaterialTheme.colorScheme.error) }
             }
         }
     }
@@ -482,7 +549,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
         try {
             cargarDatos()
         } catch (e: Exception) {
-            error = e.message ?: "No se pudo cargar la flota."
+            error = mensajeError(e)
         } finally {
             cargando = false
         }
@@ -523,7 +590,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
                             cargarDatos()
                             aviso(ctx, "Vehículo registrado en Supabase")
                         } catch (e: Exception) {
-                            error = e.message ?: "No se pudo registrar el vehículo."
+                            error = mensajeError(e)
                         } finally {
                             guardando = false
                         }
@@ -545,7 +612,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
                     try {
                         cargarDatos()
                     } catch (e: Exception) {
-                        error = e.message ?: "No se pudo cargar la flota."
+                        error = mensajeError(e)
                     } finally {
                         cargando = false
                     }
@@ -587,7 +654,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
                                 codigoGenerado =
                                     SupabaseActivacion.crearCodigo(ctx, v.id)
                             } catch (e: Exception) {
-                                error = e.message
+                                error = mensajeError(e)
                                     ?: "No se pudo generar la clave."
                             } finally {
                                 procesandoId = null
@@ -667,7 +734,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
                                             cargarDatos()
                                             aviso(ctx, "Vehículo asignado correctamente")
                                         } catch (e: Exception) {
-                                            error = e.message
+                                            error = mensajeError(e)
                                                 ?: "No se pudo asignar el vehículo."
                                         } finally {
                                             procesandoId = null
@@ -691,7 +758,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
                                     cargarDatos()
                                     aviso(ctx, "Asignación revocada")
                                 } catch (e: Exception) {
-                                    error = e.message
+                                    error = mensajeError(e)
                                         ?: "No se pudo revocar la asignación."
                                 } finally {
                                     procesandoId = null
@@ -774,7 +841,7 @@ fun Flota(a: Almacen, usuario: PerfilAutenticado) {
                                 "Acceso activado"
                         )
                     } catch (e: Exception) {
-                        error = e.message
+                        error = mensajeError(e)
                             ?: "No se pudo cambiar el acceso."
                     } finally {
                         procesandoId = null

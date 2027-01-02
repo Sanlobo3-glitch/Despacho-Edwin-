@@ -1,6 +1,11 @@
 package com.lobo.despacho
 
 import android.os.Bundle
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -15,6 +20,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,12 +51,41 @@ class MainActivity : ComponentActivity() {
                 var error by remember { mutableStateOf<String?>(null) }
                 var tab by rememberSaveable { mutableIntStateOf(0) }
                 val scope = rememberCoroutineScope()
+                var sincronizacion by remember { mutableIntStateOf(0) }
+                var aviso by remember { mutableStateOf<String?>(null) }
+                DisposableEffect(perfil?.id) {
+                    val usuarioActual = perfil
+                    if (usuarioActual == null) {
+                        onDispose { }
+                    } else {
+                        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                        val callback = object : ConnectivityManager.NetworkCallback() {
+                            override fun onAvailable(network: Network) {
+                                scope.launch {
+                                    delay(1500)
+                                    try {
+                                        val subidos = sincronizarPendientes(this@MainActivity, usuarioActual.id)
+                                        if (subidos > 0) {
+                                            sincronizacion++
+                                            aviso = if (subidos == 1) "Se subió 1 viaje pendiente." else "Se subieron $subidos viajes pendientes."
+                                            delay(4000); aviso = null
+                                        }
+                                    } catch (e: Exception) { }
+                                }
+                            }
+                        }
+                        val solicitud = NetworkRequest.Builder()
+                            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+                        try { cm.registerNetworkCallback(solicitud, callback) } catch (e: Exception) { }
+                        onDispose { try { cm.unregisterNetworkCallback(callback) } catch (e: Exception) { } }
+                    }
+                }
 
                 LaunchedEffect(Unit) {
                     try {
                         perfil = SupabaseAuth.restaurarSesion(this@MainActivity)
                     } catch (e: Exception) {
-                        error = e.message ?: "No se pudo restaurar la sesión."
+                        error = mensajeError(e)
                     } finally {
                         cargando = false
                     }
@@ -80,7 +115,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                         tab = 0
                                     } catch (e: Exception) {
-                                        error = e.message ?: "No se pudo iniciar sesión."
+                                        error = mensajeError(e)
                                     } finally {
                                         procesando = false
                                     }
@@ -117,7 +152,7 @@ class MainActivity : ComponentActivity() {
                                             colors = NavigationBarItemDefaults.colors(
                                                 selectedIconColor = Verde,
                                                 selectedTextColor = Verde,
-                                                indicatorColor = Tarjeta,
+                                                indicatorColor = Verde.copy(alpha = 0.12f),
                                                 unselectedIconColor = Gris,
                                                 unselectedTextColor = Gris
                                             )
@@ -127,7 +162,7 @@ class MainActivity : ComponentActivity() {
                             }
                         ) { pad ->
                             Column(
-                                Modifier.fillMaxSize().padding(pad)
+                                Modifier.fillMaxSize().background(Fondo).padding(pad)
                             ) {
                                 Row(
                                     Modifier.fillMaxWidth()
@@ -173,10 +208,14 @@ class MainActivity : ComponentActivity() {
                                 }
 
                                 Box(Modifier.fillMaxWidth().height(4.dp).background(Verde))
+                                aviso?.let {
+                                    Text(it, color = Verde, style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.fillMaxWidth().background(Tarjeta).padding(horizontal = 16.dp, vertical = 6.dp))
+                                }
 
                                 when (tab) {
                                     0 -> Registrar(almacen, usuario)
-                                    1 -> Matriz(almacen)
+                                    1 -> key(sincronizacion) { Matriz(almacen, usuario) }
                                     2 -> if (esAdmin) Flota(almacen, usuario) else Registrar(almacen, usuario)
                                 }
                             }
